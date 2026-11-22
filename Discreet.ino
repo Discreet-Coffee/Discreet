@@ -10,6 +10,7 @@
 #include <ArduinoJson.h>
 #include <ESPmDNS.h>
 #include <NimBLEDevice.h>
+#include <HX711.h>
 
 // ===== BLE Scale Variables (KP2048B) =====
 static NimBLEUUID SCALE_SERVICE_UUID("0000FFB0-0000-1000-8000-00805F9B34FB");
@@ -23,6 +24,27 @@ NimBLEAdvertisedDevice* scaleTarget = nullptr;
 volatile float scaleWeight = 0;
 volatile bool scaleConnected = false;
 volatile bool tareRequested = false;
+
+// ===== Load cell (HX711) =====
+HX711 loadCell;
+volatile float loadCellWeight = 0;      // smoothed grams
+volatile bool loadCellValid  = false;  // true only while samples are arriving
+volatile bool loadCellTareRequested = false;
+int weightSource = 0;   // 0 = none, 1 = BLE scale, 2 = load cell (locked at shot start)
+const float loadCellCalFactor = -642.9802;  // negative = your bench "-1 *" sign flip built in
+
+#define RELAY_PIN 27
+const bool RELAY_ON = LOW;                 // change to HIGH if your module is active-high
+const unsigned long VALVE_DELAY_MS = 100;  // pump off -> valve fires
+bool relayState = false;
+unsigned long weightReachedTime = 0;
+
+// ===== Scale zero check at shot start =====
+const unsigned long SCALE_SETTLE_MS = 500;   // wait for the tare to take effect
+const unsigned long SCALE_CHECK_MS  = 1000;  // must stay at zero for this long
+const float         SCALE_ZERO_TOL  = 1.0;   // grams that count as "zero"
+bool scaleChecked = false;                   // true = passed, weight cut-off allowed
+bool scaleFailed  = false;                   // true = failed, scale ignored this shot
 
 // Shot weight cutoff
 double targetWeight = 36;     // g in the cup at the end of the shot
@@ -58,6 +80,10 @@ WebServer server(80);
 
 // Buzzer pin definition
 #define BUZZER_PIN 4  // Change this to the actual GPIO you're using
+
+// Load cell (HX711)
+#define HX_DT   16
+#define HX_SCK  17
 
 // Initialize Thermo COMMENTED OUT UNTIL DEFINED
 MAX6675 thermocouple(thermoCLK, thermoCS, thermoDO);
@@ -294,6 +320,10 @@ void handleAdjust() {
   else if (var == "prepressure") {
     PrePressureSetpoint = constrain(PrePressureSetpoint + val, 1, 9);
   }
+  else if (var == "tare") {
+      tareRequested = true;
+      loadCellTareRequested = true;
+  }
   server.send(200, "text/plain", "OK");
 }
 
@@ -326,8 +356,16 @@ void handleGetValues() {
   doc["Kd"] = Kd;
   doc["brewTemp"] = brewTemp;
   doc["steamSetpoint"] = steamSetpoint;
-  doc["weight"] = scaleWeight;
-  doc["scaleOn"] = scaleConnected;
+  if (scaleConnected) {
+    doc["weight"] = scaleWeight;
+    doc["scaleOn"] = true;
+  } else if (loadCellValid) {
+    doc["weight"] = loadCellWeight;
+    doc["scaleOn"] = true;
+  } else {
+    doc["weight"] = 0;
+    doc["scaleOn"] = false;
+  }
   doc["targetweight"] = targetWeight;
   doc["weightoffset"] = weightOffset;
   doc["prepressure"] = PrePressureSetpoint;
@@ -717,8 +755,46 @@ void scaleTask(void* param) {
 Bluetooth Scale Intigration Code END
 */
 
+// ===== Load cell task (read-only for now) =====
+void loadCellTask(void* param) {
+  const float ALPHA = 0.2f;
+  bool first = true;
+  float smoothed = 0;
+  float tareOffset = 0;
+  unsigned long lastSample = 0, lastDebug = 0;
+
+  for (;;) {
+    if (loadCell.is_ready()) {
+      if (first) {
+        loadCell.tare(10);          // blocks this task only (~1 s), not the main loop
+        first = false;
+        smoothed = 0;
+      } else {
+        float raw = loadCell.get_units(1);
+        smoothed = ALPHA * raw + (1.0f - ALPHA) * smoothed;
+        if (loadCellTareRequested) {
+          tareOffset = smoothed;
+          loadCellTareRequested = false;
+        }
+        loadCellWeight = smoothed - tareOffset;
+        lastSample = millis();
+      }
+    }
+
+    loadCellValid = !first && (millis() - lastSample < 1000);
+
+    if (millis() - lastDebug >= 500) {
+      lastDebug = millis();
+      Serial.printf("LoadCell: %.1f g  valid=%d\n", loadCellWeight, loadCellValid);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
 
 void setup() {
+  digitalWrite(RELAY_PIN, !RELAY_ON);
+  pinMode(RELAY_PIN, OUTPUT);
 
   Serial.begin(115200);
   delay(2000);
@@ -770,6 +846,12 @@ void setup() {
   xTaskCreate(scaleTask, "scale", 6144, NULL, 1, NULL);
   // BLE scale END
 
+  // Load cell START
+  loadCell.begin(HX_DT, HX_SCK);
+  loadCell.set_scale(loadCellCalFactor);
+  xTaskCreatePinnedToCore(loadCellTask, "loadcell", 4096, NULL, 1, NULL, 0);
+  // Load cell END
+
   delay(2000); //delay before anything starts happening.
   //setpoint = 10; // OVERIDE FOR DEVELOPMENT
 
@@ -796,7 +878,11 @@ void loop() {
     if (!shotStarted) {
       shotStarted = true;
       tareRequested = true;
+      loadCellTareRequested = true;
       preinftime = (bloomtime > 0 && preinftime < 5) ? 8 : preinftime;
+      weightSource = scaleConnected ? 1 : (loadCellValid ? 2 : 0);   // <-- add
+      scaleChecked = false;
+      scaleFailed  = false;
     }
 
     
@@ -805,6 +891,24 @@ void loop() {
       // Calculate shot time
       elapsedTime = millis() - acDetectedTime;
       actime = elapsedTime / 1000;
+
+      // ---- Scale zero check ----
+      if (weightSource != 0 && !scaleChecked && !scaleFailed) {
+        float w = (weightSource == 1) ? scaleWeight : loadCellWeight;
+        if (weightSource == 1 && !scaleConnected) {
+          scaleFailed = true;
+        } else if (weightSource == 2 && !loadCellValid) {
+          scaleFailed = true;
+        } else if (elapsedTime >= SCALE_SETTLE_MS) {
+          if (fabsf(w) > SCALE_ZERO_TOL) {
+            scaleFailed = true;
+            Serial.printf("Scale zero check FAILED: %.1f g at %lu ms\n", w, elapsedTime);
+          } else if (elapsedTime >= SCALE_SETTLE_MS + SCALE_CHECK_MS) {
+            scaleChecked = true;
+            Serial.println("Scale zero check passed");
+          }
+        }
+      }
 
       // --- PRE-INFUSION ---
       if (preinftime > 0 && actime < preinftime) {
@@ -846,12 +950,20 @@ void loop() {
       else SetPump();
       }
     
-      if (scaleConnected && elapsedTime > 1500 && scaleWeight >= targetWeight - weightOffset) {
+      float activeWeight = (weightSource == 1) ? scaleWeight : loadCellWeight;
+            if (scaleChecked && (weightSource == 1 || (weightSource == 2 && loadCellValid)) && elapsedTime > 1500 && activeWeight >= targetWeight - weightOffset) {
         weightReached = true;
+        weightReachedTime = millis();   // <-- add
         pumppower = 0;
         light.setBrightness(pumppower);
       }
     
+    }
+    
+    // Fire the valve a short time after the pump stops
+    if (weightReached && !relayState && millis() - weightReachedTime >= VALVE_DELAY_MS) {
+      relayState = true;
+      digitalWrite(RELAY_PIN, RELAY_ON);
     }
 
     // AC Turned off
@@ -865,6 +977,8 @@ void loop() {
       pumpPowerSetExtraction = false;
       offcount = 0;
       weightReached = false;
+      relayState = false;                    // <-- add
+      digitalWrite(RELAY_PIN, !RELAY_ON);    // <-- add
     }
   }
 }
