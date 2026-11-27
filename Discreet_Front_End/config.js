@@ -29,8 +29,11 @@ function loadConfig() {
       document.getElementById("offset").value =
         data.offset || 0;
 
-      document.getElementById("weightOffset").value =
-        data.weightOffset ?? 4;
+      document.getElementById("targetweight").value =
+        data.targetweight || 36;
+		
+	  document.getElementById("weightOffset").value =
+        data.weightOffset || 2;
 
       document.getElementById("steamSetpoint").value =
         data.steamSetpoint || 0;
@@ -74,7 +77,11 @@ function saveConfig() {
       document.getElementById("offset").value
     ),
 
-    weightOffset: Number(
+    targetweight: Number(
+      document.getElementById("targetweight").value
+    ),
+    
+	weightOffset: Number(
       document.getElementById("weightOffset").value
     ),
 

@@ -433,7 +433,7 @@ void runPID() {
 
 void GetPressure(){
 
-  if (!acDetected) { //Dont read pressure when not pulling a shot. Pressure sensor is before the solenoid so will show pressure build in boiler.
+  if (!acDetected || relayState) { //Dont read pressure when not pulling a shot, or once the valve relay has fired. Pressure sensor is before the solenoid so will show boiler pressure.
     currentPressure = 0;
     return;
   }
@@ -535,43 +535,55 @@ void setupServerRoutes() {
   });
 
   server.on("/saveConfig", HTTP_POST, []() {
-  
+
     StaticJsonDocument<512> doc;
-  
+
     if (deserializeJson(doc, server.arg("plain"))) {
       server.send(400, "text/plain", "Invalid JSON");
       return;
     }
-  
+
+    // Check every value first (offset first, the temperatures depend on it)
+    bool fixed = false;
+    float newOffset  = cfgValue(doc, "offset",        0,  15,   8, offset, fixed);
+    float newKp      = cfgValue(doc, "Kp",            0, 500,  75, Kp, fixed);
+    float newKi      = cfgValue(doc, "Ki",            0, 200,   3, Ki, fixed);
+    float newKd      = cfgValue(doc, "Kd",            0, 200,  40, Kd, fixed);
+    float newTarget  = cfgValue(doc, "targetWeight",  0, 100,  36, targetWeight, fixed);
+    float newWOffset = cfgValue(doc, "weightOffset",  0,  10,   1, weightOffset, fixed);
+    float newSet     = cfgValue(doc, "setpoint",      0, 100,  90, setpoint - offset, fixed);
+    float newSteam   = cfgValue(doc, "steamSetpoint", 120, 150, 135, steamSetpoint - offset, fixed);
+
     // Remove old config
     SD.remove("/config.json");
-  
+
     File file = SD.open("/config.json", FILE_WRITE);
-  
+
     if (!file) {
       server.send(500, "text/plain", "Write failed");
       return;
     }
-  
+
     serializeJson(doc, file);
-  
     file.close();
 
-    Kp = doc["Kp"];
-    Ki = doc["Ki"];
-    Kd = doc["Kd"];
-    myPID.SetTunings(Kp, Ki, Kd); 
+    // Apply the checked values
+    Kp = newKp;
+    Ki = newKi;
+    Kd = newKd;
+    myPID.SetTunings(Kp, Ki, Kd);
 
-    offset = doc["offset"] | offset;
-    weightOffset = doc["weightOffset"] | weightOffset;
-    setpoint = (doc["setpoint"] | setpoint) + offset;
-    steamSetpoint = (doc["steamSetpoint"] | steamSetpoint) + offset;
-    PIDonly = doc["PIDonly"] | PIDonly;
+    offset        = newOffset;
+    targetWeight  = newTarget;
+    weightOffset  = newWOffset;
+    setpoint      = newSet + offset;
+    steamSetpoint = newSteam + offset;
+    PIDonly       = doc["PIDonly"] | PIDonly;
 
-    Serial.println("Config saved");
-  
-    server.send(200, "text/plain", "Saved");
-  
+    Serial.println(fixed ? "Config saved (some values reset to defaults)" : "Config saved");
+
+    server.send(200, "text/plain", fixed ? "Saved (some values reset to defaults)" : "Saved");
+
   });
 
   server.on("/applyTheme", HTTP_GET, handleApplyTheme);
@@ -614,6 +626,7 @@ void loadSDConfig() {
     Kd = doc["Kd"] | Kd;
     setpoint = doc["setpoint"] | setpoint;
     offset = doc["offset"] | offset;
+    targetWeight = doc["targetWeight"] | targetWeight; 
     weightOffset = doc["weightOffset"] | weightOffset; 
     steamSetpoint = doc["steamSetpoint"] | steamSetpoint;
     PIDonly = doc["PIDonly"] | PIDonly;
@@ -792,6 +805,21 @@ void loadCellTask(void* param) {
   }
 }
 
+// Returns the posted value for `key` if it is a number within lo..hi.
+// A missing key keeps the current value; anything out of range becomes `def`.
+// The clean value is written back into the document so the saved file holds it too.
+static float cfgValue(JsonDocument &doc, const char *key, float lo, float hi,
+                      float def, float current, bool &fixed) {
+  float v = doc[key].is<float>() ? doc[key].as<float>() : current;
+  if (isnan(v) || v < lo || v > hi) {
+    Serial.printf("Config: %s=%.2f out of range (%.0f-%.0f), using %.2f\n", key, v, lo, hi, def);
+    v = def;
+    fixed = true;
+  }
+  doc[key] = v;
+  return v;
+}
+
 void setup() {
   digitalWrite(RELAY_PIN, !RELAY_ON);
   pinMode(RELAY_PIN, OUTPUT);
@@ -811,7 +839,7 @@ void setup() {
  
   // OTA Setup
   ArduinoOTA.setHostname("Discreet"); // Set a unique hostname
-  ArduinoOTA.setPassword("Discreet"); // Optional: Set a password for security
+  ArduinoOTA.setPassword("discreet"); // Optional: Set a password for security
   ArduinoOTA.begin(); // Start OTA service
 
   // === Web Routes ===

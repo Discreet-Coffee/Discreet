@@ -5,6 +5,7 @@
 	"Ki": 3,
 	"Kd": 40,
 	"setpoint": 93,
+	"targetWeight": 4,
 	"weightOffset": 4,
 	"offset": 9,
 	"steamSetpoint": 135,
