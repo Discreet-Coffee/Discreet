@@ -30,7 +30,7 @@ function loadConfig() {
         data.offset || 0;
 
       document.getElementById("targetweight").value =
-        data.targetweight || 36;
+        data.targetWeight ?? 36;
 		
 	  document.getElementById("weightOffset").value =
         data.weightOffset || 2;
@@ -77,7 +77,7 @@ function saveConfig() {
       document.getElementById("offset").value
     ),
 
-    targetweight: Number(
+    targetWeight: Number(
       document.getElementById("targetweight").value
     ),
     
