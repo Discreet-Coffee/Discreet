@@ -2,7 +2,11 @@
 
 An open-source ESP32-based espresso machine controller with PID temperature control, pressure profiling, pre-infusion, and a web UI served directly from an SD card. Designed on the Gaggia Classic Pro but compatible with any single boiler machine.
 
-Join the discord - discreetcoffee.co.uk
+> **Version 2 is here.** This is version 1, kept for reference. The new firmware is at
+> [Discreet_v2.0](https://github.com/Discreet-Coffee/Discreet_v2.0), with the touchscreen at
+> [Screen_Discreet](https://github.com/Discreet-Coffee/Screen_Discreet).
+
+Website: [discreetcoffee.co.uk](https://discreetcoffee.co.uk) · Join the Discord: [discreetcoffee.co.uk/discord](https://discreetcoffee.co.uk/discord)
 
 ---
 
